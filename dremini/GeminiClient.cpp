@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <dremini/GeminiClient.hpp>
 #include <list>
 #include <random>
@@ -54,19 +55,20 @@ static ContentType parseContentType(const std::string_view& contentType) {
     return iter->second;
 }
 
-static std::optional<int> try_stoi(const std::string_view sv) {
-    try {
-        size_t pos = 0;
-        return std::stoi(sv.data(), &pos);
-        if (pos != sv.size())
-            return std::nullopt;
-    } catch (const std::exception& e) {
-        return std::nullopt;
-    }
-}
 
 namespace dremini {
 namespace internal {
+
+std::optional<int> parseGeminiStatus(const std::string_view status) {
+    if (status.size() != 2 || status[0] < '0' || status[0] > '9' ||
+        status[1] < '0' || status[1] > '9')
+        return std::nullopt;
+    int value = 0;
+    const auto result = std::from_chars(status.data(), status.data() + status.size(), value);
+    if (result.ec != std::errc{} || result.ptr != status.data() + status.size())
+        return std::nullopt;
+    return value;
+}
 
 GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double timeout,
                            intmax_t maxBodySize, double maxTransferDuration, ServerTrust trust,
@@ -466,7 +468,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
             return;
         }
 
-        auto statusCode = try_stoi(std::string(header.begin(), header.begin() + 2));
+        auto statusCode = parseGeminiStatus(header.substr(0, 2));
         if (statusCode.has_value() == false) {
             // bad response again
             haveResult(ReqResult::BadResponse, nullptr);

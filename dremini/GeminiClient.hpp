@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -63,6 +64,8 @@ inline trantor::TLSPolicyPtr withClientCert(const std::string& certificatePath,
 
 namespace internal
 {
+
+std::optional<int> parseGeminiStatus(std::string_view status);
 
 class GeminiClient : public std::enable_shared_from_this<GeminiClient>
 {
