@@ -1,11 +1,12 @@
 #include <dremini/GeminiServer.hpp>
 #include "LayoutJitter.hpp"
-#include "GuardedPointer.hpp"
 #include <drogon/HttpAppFramework.h>
 #include <drogon/utils/Utilities.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -22,6 +23,7 @@ namespace
 constexpr std::size_t kMaxRequestLineBytes = 1024;
 constexpr std::size_t kMaxResponseHeaderBytes = 1024;
 constexpr std::size_t kRequestDeadlineSeconds = 60;
+constexpr std::size_t kResponseDrainDeadlineSeconds = 60;
 // All listeners dispatch into the same application event-loop pool.
 std::atomic_uint32_t nextApplicationLoop{0};
 
@@ -119,26 +121,39 @@ std::optional<ParsedRequestLine> parseRequestLine(std::string_view value) noexce
 
 struct ConnectionState
 {
-    enum class Phase { CollectingTitanBody, Dispatched };
+    enum class Phase { Handshaking, ReadingRequest, CollectingTitanBody, Dispatched };
 
-    explicit ConnectionState(Phase phase) : phase(phase) {}
-
-    Phase phase;
-    std::atomic_bool responseClaimed{false};
+    Phase phase = Phase::Handshaking;
+    bool responseClaimed = false;
     HttpRequestPtr request;
     std::size_t expectedBodyBytes = 0;
     std::string body;
-    std::shared_ptr<ConnectionPermit> permit;
+    std::optional<ConnectionPermit> permit;
+    TimerId deadline = InvalidTimerId;
 };
 
-std::shared_ptr<ConnectionState> replaceConnectionState(
-    const TcpConnectionPtr &connection, ConnectionState::Phase phase)
+void setConnectionDeadline(const TcpConnectionPtr &connection,
+                           ConnectionState &state, double seconds)
 {
-    auto state = std::make_shared<ConnectionState>(phase);
-    if (const auto previous = connection->getContext<ConnectionState>())
-        state->permit = std::move(previous->permit);
-    connection->setContext(state);
-    return state;
+    auto *loop = connection->getLoop();
+    if (state.deadline != InvalidTimerId)
+        loop->invalidateTimer(state.deadline);
+    const std::weak_ptr<TcpConnection> weak = connection;
+    state.deadline = loop->runAfter(seconds, [weak] {
+        if (const auto connection = weak.lock())
+            connection->forceClose();
+    });
+}
+
+std::string readPem(const std::string &path)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("Cannot open Gemini TLS file: " + path);
+    std::string pem{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    if (pem.empty())
+        throw std::runtime_error("Empty Gemini TLS file: " + path);
+    return pem;
 }
 
 }  // namespace
@@ -191,49 +206,49 @@ GeminiServer::GeminiServer(EventLoop* loop,
     }
     LOG_DEBUG << "Creating srver on address " << listenAddr.toIpPort();
 
-    auto tlsPolicy = trantor::TLSPolicy::defaultServerPolicy(cert, key);
+    // Load and validate the credentials before serving. The per-connection
+    // TLS upgrade must not reopen credential files in the serving sandbox.
+    auto tlsPolicy = trantor::TLSPolicy::defaultServerPolicy({}, {});
+    tlsPolicy->setCertificatePem(readPem(cert), readPem(key));
     // Gemini permits both anonymous clients and clients authenticating with a
     // self-signed certificate. Request a certificate without requiring one;
     // application routes decide whether a certificate is necessary.
     tlsPolicy->setPeerCertificateRequest(false)
         .setCertificateVerification(false);
-    server_.enableSSL(std::move(tlsPolicy));
-    server_.setConnectionCallback([self = GuardedPointer<GeminiServer>{this}](const TcpConnectionPtr& conn) {self->onConnection(conn);});
+    trantor::newSSLContext(*tlsPolicy, true);
+    server_.setConnectionCallback(
+        [limiter = connectionLimiter_, tlsPolicy = std::move(tlsPolicy)](const TcpConnectionPtr &conn) {
+            onConnection(conn, limiter, tlsPolicy);
+        });
     // Parsing needs immutable options, not access to the server object.
     server_.setRecvMessageCallback([options = titanOptions_](const TcpConnectionPtr& conn, MsgBuffer* buf){onMessage(conn, buf, options);});
 }
 
-void GeminiServer::onConnection(const TcpConnectionPtr& conn)
+void GeminiServer::onConnection(const TcpConnectionPtr &conn,
+                                const std::shared_ptr<ConnectionLimiter> &limiter,
+                                const TLSPolicyPtr &tlsPolicy)
 {
     if (!conn->connected())
     {
-        if (const auto state = conn->getContext<ConnectionState>())
+        if (const auto state = conn->getContext<ConnectionState>()) {
+            conn->getLoop()->invalidateTimer(state->deadline);
             state->permit.reset();
+            conn->clearContext();
+        }
         return;
     }
-    if (!connectionLimiter_->tryAcquire())
+    auto state = std::make_shared<ConnectionState>();
+    if (!limiter->tryAcquire())
     {
         conn->forceClose();
         return;
     }
-    auto state = std::make_shared<ConnectionState>(ConnectionState::Phase::CollectingTitanBody);
-    state->permit = std::make_shared<ConnectionPermit>(connectionLimiter_);
-    conn->setContext(std::move(state));
-    const std::weak_ptr<TcpConnection> weak = conn;
-    conn->getLoop()->runAfter(kRequestDeadlineSeconds, [weak] {
-        const auto connection = weak.lock();
-        if (!connection || !connection->connected()) return;
+    state->permit.emplace(limiter);
+    conn->setContext(state);
+    setConnectionDeadline(conn, *state, kRequestDeadlineSeconds);
+    conn->startEncryption(tlsPolicy, true, [](const TcpConnectionPtr &connection) {
         if (const auto state = connection->getContext<ConnectionState>())
-        {
-            // sendClaimedResponseBack() has already queued the complete
-            // response and initiated an orderly TLS shutdown. Do not turn a
-            // slow reader into a truncated, ambiguous Gemini response.
-            bool unclaimed = false;
-            if (!state->responseClaimed.compare_exchange_strong(
-                    unclaimed, true, std::memory_order_acq_rel))
-                return;
-        }
-        connection->forceClose();
+            state->phase = ConnectionState::Phase::ReadingRequest;
     });
 }
 
@@ -249,32 +264,31 @@ void GeminiServer::setIoThreadNum(size_t n)
 
 void GeminiServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf, TitanOptions options)
 {
+    const auto state = conn->getContext<ConnectionState>();
+    if (!state || state->phase == ConnectionState::Phase::Handshaking)
+    {
+        conn->forceClose();
+        return;
+    }
     const LayoutJitter layoutJitter;
     auto *stackJitter = static_cast<volatile unsigned char *>(
         __builtin_alloca(layoutJitter.stackBytes()));
     layoutJitter.touchStack(stackJitter, layoutJitter.stackBytes());
 
-    if (const auto state = conn->getContext<ConnectionState>(); state &&
-        state->phase == ConnectionState::Phase::Dispatched)
+    if (state->phase == ConnectionState::Phase::Dispatched)
     {
         LOG_WARN << "Extra message received for Gemini/Titan connection";
         buf->retrieveAll();
-        // The network and application callbacks run on different loops.
-        // Whichever side claims the response first owns the connection.
-        // If application output has started, drain the invalid input while
-        // its complete response finishes its orderly TLS shutdown. If it
-        // has not started, replace it with one complete protocol error.
-        if (state->responseClaimed.exchange(true, std::memory_order_acq_rel))
+        if (state->responseClaimed)
             return;
         auto response = HttpResponse::newHttpResponse();
         response->setStatusCode(static_cast<HttpStatusCode>(59));
         response->addHeader("meta", "Trailing data after request");
-        sendClaimedResponseBack(conn, response);
+        sendResponseBack(conn, response);
         return;
     }
 
-    if (const auto state = conn->getContext<ConnectionState>(); state &&
-        state->phase == ConnectionState::Phase::CollectingTitanBody && state->request)
+    if (state->phase == ConnectionState::Phase::CollectingTitanBody)
     {
         if (state->body.size() > state->expectedBodyBytes)
         {
@@ -394,7 +408,7 @@ void GeminiServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf, Titan
         if (titan.request->token)
             req->addHeader("titan-token", *titan.request->token);
 
-        auto state = replaceConnectionState(conn, ConnectionState::Phase::CollectingTitanBody);
+        state->phase = ConnectionState::Phase::CollectingTitanBody;
         state->request = std::move(req);
         state->expectedBodyBytes = titan.request->size;
         // The declared size is peer-controlled. Do not reserve it: memory is
@@ -420,7 +434,7 @@ void GeminiServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf, Titan
 
 void GeminiServer::dispatchRequest(const TcpConnectionPtr &conn, HttpRequestPtr req)
 {
-    replaceConnectionState(conn, ConnectionState::Phase::Dispatched);
+    conn->getContext<ConnectionState>()->phase = ConnectionState::Phase::Dispatched;
     const auto threadNum = app().getThreadNum();
     if (threadNum == 0)
     {
@@ -429,17 +443,24 @@ void GeminiServer::dispatchRequest(const TcpConnectionPtr &conn, HttpRequestPtr 
         return;
     }
     const auto idx = nextApplicationLoop.fetch_add(1, std::memory_order_relaxed) % threadNum;
-    // Drogon only accepts request from it's own event loops
-    app().getIOLoop(idx)->runInLoop([req=std::move(req), conn=std::move(conn)](){
-        app().forward(req, [req=std::move(req), conn=std::move(conn)](const HttpResponsePtr& resp){
-            GeminiServer::sendResponseBack(conn, resp);
+    // A pending application handler must not keep a closed socket alive.
+    const std::weak_ptr<TcpConnection> weak = conn;
+    app().getIOLoop(idx)->runInLoop([req = std::move(req), weak] {
+        if (weak.expired())
+            return;
+        app().forward(req, [weak](const HttpResponsePtr &resp) {
+            if (const auto connection = weak.lock())
+                GeminiServer::sendResponseBack(connection, resp);
         });
     });
 }
 
 void GeminiServer::rejectRequest(const TcpConnectionPtr &conn, int status, std::string meta)
 {
-    replaceConnectionState(conn, ConnectionState::Phase::Dispatched);
+    const auto state = conn->getContext<ConnectionState>();
+    state->phase = ConnectionState::Phase::Dispatched;
+    state->request.reset();
+    std::string{}.swap(state->body);
     auto response = HttpResponse::newHttpResponse();
     response->setStatusCode(static_cast<HttpStatusCode>(status));
     response->addHeader("meta", std::move(meta));
@@ -454,10 +475,14 @@ void GeminiServer::setIoLoopThreadPool(const std::shared_ptr<EventLoopThreadPool
 
 void GeminiServer::sendResponseBack(const TcpConnectionPtr& conn, const HttpResponsePtr& resp)
 {
-    const auto state = conn->getContext<ConnectionState>();
-    if (!state || state->responseClaimed.exchange(true, std::memory_order_acq_rel))
-        return;
-    sendClaimedResponseBack(conn, resp);
+    conn->getLoop()->runInLoop([conn, resp] {
+        const auto state = conn->getContext<ConnectionState>();
+        if (!state || state->responseClaimed)
+            return;
+        state->responseClaimed = true;
+        setConnectionDeadline(conn, *state, kResponseDrainDeadlineSeconds);
+        sendClaimedResponseBack(conn, resp);
+    });
 }
 
 void GeminiServer::sendClaimedResponseBack(const TcpConnectionPtr& conn, const HttpResponsePtr& resp)

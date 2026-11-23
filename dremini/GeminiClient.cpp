@@ -138,6 +138,8 @@ const char* GeminiClient::phaseName() const {
             return "dns";
         case Phase::ConnectingOrTls:
             return "tcp-or-tls";
+        case Phase::VerifyingPeer:
+            return "peer-verification";
         case Phase::AwaitingHeader:
             return "gemini-header";
         case Phase::ReceivingBody:
@@ -211,6 +213,8 @@ void GeminiClient::haveResult(drogon::ReqResult result, const trantor::MsgBuffer
     loop_->assertInLoopThread();
     if (callbackCalled_ == true)
         return;
+    if (result == ReqResult::Ok && phase_ != Phase::ReceivingBody)
+        result = ReqResult::BadResponse;
     callbackCalled_ = true;
 
     phase_ = Phase::Complete;
@@ -227,12 +231,6 @@ void GeminiClient::haveResult(drogon::ReqResult result, const trantor::MsgBuffer
         callback_(result, nullptr);
         return;
     }
-    if (!headerReceived_) {
-        client_ = nullptr;
-        callback_(ReqResult::BadResponse, nullptr);
-        return;
-    }
-
     // check ok. now we can get the body
     auto resp = HttpResponse::newHttpResponse();
     if (client_) {
@@ -315,7 +313,6 @@ void GeminiClient::connectNextAddressInLoop() {
 }
 
 void GeminiClient::sendRequestInLoop() {
-    trustStarted_ = false;
     auto weakPtr = weak_from_this();
     client_ = std::make_shared<trantor::TcpClient>(loop_, peerAddress_, "GeminiClient");
     auto tlsPolicy = std::make_shared<trantor::TLSPolicy>(*tlsPolicy_);
@@ -335,7 +332,7 @@ void GeminiClient::sendRequestInLoop() {
         LOG_TRACE << "This is " << (void*)thisPtr.get();
 
         if (connPtr->connected()) {
-            if (thisPtr->trustStarted_)
+            if (thisPtr->phase_ != Phase::ConnectingOrTls)
                 return;
             const auto certificate = connPtr->peerCertificate();
             if (!certificate) {
@@ -343,7 +340,7 @@ void GeminiClient::sendRequestInLoop() {
                 connPtr->forceClose();
                 return;
             }
-            thisPtr->trustStarted_ = true;
+            thisPtr->phase_ = Phase::VerifyingPeer;
             const auto decision = std::make_shared<std::atomic_bool>(false);
             const std::weak_ptr<trantor::TcpConnection> weakConnection = connPtr;
             try {
@@ -360,7 +357,8 @@ void GeminiClient::sendRequestInLoop() {
                         self->loop_->runInLoop([weakPtr, weakConnection, accepted] {
                             const auto self = weakPtr.lock();
                             const auto connection = weakConnection.lock();
-                            if (!self || !connection || self->callbackCalled_)
+                            if (!self || !connection || self->phase_ != Phase::VerifyingPeer ||
+                                !self->client_ || self->client_->connection() != connection)
                                 return;
                             if (!connection->connected()) {
                                 self->haveResult(ReqResult::NetworkFailure, nullptr);
@@ -381,7 +379,10 @@ void GeminiClient::sendRequestInLoop() {
                 connPtr->forceClose();
             }
         } else {
-            thisPtr->haveResult(ReqResult::Ok, connPtr->getRecvBuffer());
+            if (thisPtr->phase_ == Phase::VerifyingPeer)
+                thisPtr->haveResult(ReqResult::NetworkFailure, nullptr);
+            else
+                thisPtr->haveResult(ReqResult::Ok, connPtr->getRecvBuffer());
         }
     });
     client_->setSSLErrorCallback([weakPtr](trantor::SSLError err) {
@@ -422,6 +423,14 @@ void GeminiClient::sendRequestInLoop() {
 
 void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
                                  trantor::MsgBuffer* msg) {
+    if (phase_ == Phase::Complete)
+        return;
+    if (phase_ != Phase::AwaitingHeader && phase_ != Phase::ReceivingBody) {
+        haveResult(ReqResult::BadResponse, nullptr);
+        connPtr->forceClose();
+        return;
+    }
+
     const LayoutJitter layoutJitter;
     auto *stackJitter = static_cast<volatile unsigned char *>(
         __builtin_alloca(layoutJitter.stackBytes()));
@@ -429,7 +438,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
 
     LOG_TRACE << "Got data from Gemini server";
 
-    if (!headerReceived_) {
+    if (phase_ == Phase::AwaitingHeader) {
         const char* crlf = msg->findCRLF();
         if (crlf == nullptr) {
             if (msg->readableBytes() > 1024) {
@@ -438,13 +447,10 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
             }
             return;
         }
-        headerReceived_ = true;
-
         if (requestTimerActive_) {
             loop_->invalidateTimer(timeoutTimerId_);
             requestTimerActive_ = false;
         }
-        phase_ = Phase::ReceivingBody;
         if (maxTransferDuration_ > 0 && !transferTimerActive_) {
             auto weakPtr = weak_from_this();
             transferTimerId_ = loop_->runAfter(maxTransferDuration_, [weakPtr]() {
@@ -484,6 +490,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
             else
                 resoneseMeta_ = "";
         }
+        phase_ = Phase::ReceivingBody;
         if (!downloadMimes_.empty() && responseStatus_ / 10 == 2) {
             std::string mime = resoneseMeta_.substr(0, resoneseMeta_.find_first_of("; ,"));
             if (std::find(downloadMimes_.begin(), downloadMimes_.end(), mime) ==

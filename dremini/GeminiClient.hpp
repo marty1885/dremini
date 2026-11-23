@@ -133,7 +133,6 @@ protected:
     trantor::InetAddress peerAddress_;
     std::vector<trantor::InetAddress> peerAddresses_;
     size_t nextPeerAddress_{0};
-    bool headerReceived_ = false;
     int responseStatus_ = 0;
     std::string resoneseMeta_;
     trantor::TimerId timeoutTimerId_;
@@ -145,6 +144,7 @@ protected:
     {
         Resolving,
         ConnectingOrTls,
+        VerifyingPeer,
         AwaitingHeader,
         ReceivingBody,
         Complete
@@ -153,7 +153,6 @@ protected:
     bool callbackCalled_ = false;
     ServerTrust trust_;
     PeerAddressPolicy peerAddressPolicy_;
-    bool trustStarted_ = false;
 };
 
 }
