@@ -110,6 +110,8 @@ public:
     }
 
 protected:
+    void fireInLoop();
+    void startRequestTimerInLoop();
     void connectNextAddressInLoop();
     void sendRequestInLoop();
     void onRecvMessage(const trantor::TcpConnectionPtr &connPtr,

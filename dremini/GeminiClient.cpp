@@ -150,63 +150,87 @@ const char* GeminiClient::phaseName() const {
     return "unknown";
 }
 
+void GeminiClient::startRequestTimerInLoop() {
+    if (!requestTimerActive_ && timeout_ > 0) {
+        auto weakPtr = weak_from_this();
+        timeoutTimerId_ = loop_->runAfter(timeout_, [weakPtr]() {
+            auto thisPtr = weakPtr.lock();
+            if (!thisPtr)
+                return;
+            const char* stage = thisPtr->phaseName();
+            trantor::TcpConnectionPtr connection;
+            if (thisPtr->client_)
+                connection = thisPtr->client_->connection();
+            if (thisPtr->phase_ == Phase::ConnectingOrTls)
+                stage = connection ? "tls-handshake" : "tcp-connect";
+            LOG_WARN << "Gemini request timeout: host=" << thisPtr->host_
+                     << " peer=" << thisPtr->peerAddress_.toIpPort() << " phase=" << stage
+                     << " socket=" << (connection ? "yes" : "no")
+                     << " raw_rx=" << (connection ? connection->bytesReceived() : 0)
+                     << " raw_tx=" << (connection ? connection->bytesSent() : 0)
+                     << " plaintext_buffered="
+                     << (connection ? connection->getRecvBuffer()->readableBytes() : 0);
+            thisPtr->haveResult(ReqResult::Timeout, nullptr);
+        });
+        requestTimerActive_ = true;
+    }
+}
+
 void GeminiClient::fire() {
+    loop_->runInLoop([self = shared_from_this()] { self->fireInLoop(); });
+}
+
+void GeminiClient::fireInLoop() {
+    startRequestTimerInLoop();
     if (isIPString(host_)) {
         bool isIpV6 = host_.find(":") != std::string::npos;
         trantor::InetAddress address(host_, port_, isIpV6);
         if (!peerAddressPolicy_(address)) {
-            if (loop_->isInLoopThread())
-                haveResult(ReqResult::BadServerAddress, nullptr);
-            else
-                loop_->queueInLoop([thisPtr = shared_from_this()] {
-                    thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
-                });
+            haveResult(ReqResult::BadServerAddress, nullptr);
             return;
         }
         peerAddresses_.push_back(address);
-        if (loop_->isInLoopThread())
-            connectNextAddressInLoop();
-        else
-            loop_->queueInLoop(
-                [thisPtr = shared_from_this()] { thisPtr->connectNextAddressInLoop(); });
+        connectNextAddressInLoop();
         return;
     }
 
-    loop_->runInLoop([thisPtr = shared_from_this()]() {
-        if (!resolver)
-            resolver = trantor::Resolver::newResolver(thisPtr->loop_, 10);
-        resolver->resolve(
-            thisPtr->host_, [thisPtr](const std::vector<trantor::InetAddress>& addresses) {
-                // NormalResolver completes on its blocking DNS worker pool, while
-                // AresResolver completes on the EventLoop.  GeminiClient state,
-                // timers, and TcpClient must only be touched by the owning loop.
-                // Always enqueue so both resolver implementations have identical
-                // callback affinity.
-                thisPtr->loop_->queueInLoop([thisPtr, addresses]() {
-                    for (const auto& addr : addresses) {
-                        const auto ip = addr.toIp();
-                        // Resolver failure sentinels constructed from sockaddr
-                        // carry a valid-family flag, so isUnspecified() alone is
-                        // insufficient.
-                        if (!addr.isUnspecified() && ip != "0.0.0.0" && ip != "::") {
-                            trantor::InetAddress peer(ip, thisPtr->port_, addr.isIpV6());
-                            if (thisPtr->peerAddressPolicy_(peer))
-                                thisPtr->peerAddresses_.push_back(peer);
-                        }
+    if (!resolver)
+        resolver = trantor::Resolver::newResolver(loop_, 10);
+    resolver->resolve(
+        host_, [weak = weak_from_this()](const std::vector<trantor::InetAddress>& addresses) {
+            // NormalResolver completes on its blocking DNS worker pool, while
+            // AresResolver completes on the EventLoop.  GeminiClient state,
+            // timers, and TcpClient must only be touched by the owning loop.
+            // Always enqueue so both resolver implementations have identical
+            // callback affinity.
+            const auto client = weak.lock();
+            if (!client) return;
+            client->loop_->queueInLoop([weak, addresses]() {
+                const auto thisPtr = weak.lock();
+                if (!thisPtr || thisPtr->callbackCalled_) return;
+                for (const auto& addr : addresses) {
+                    const auto ip = addr.toIp();
+                    // Resolver failure sentinels constructed from sockaddr
+                    // carry a valid-family flag, so isUnspecified() alone is
+                    // insufficient.
+                    if (!addr.isUnspecified() && ip != "0.0.0.0" && ip != "::") {
+                        trantor::InetAddress peer(ip, thisPtr->port_, addr.isIpV6());
+                        if (thisPtr->peerAddressPolicy_(peer))
+                            thisPtr->peerAddresses_.push_back(peer);
                     }
-                    if (thisPtr->peerAddresses_.empty()) {
-                        thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
-                        return;
-                    }
-                    // Prefer IPv4 on machines whose IPv6 route may be absent or
-                    // incomplete, while retaining every result as a fallback.
-                    std::stable_sort(
-                        thisPtr->peerAddresses_.begin(), thisPtr->peerAddresses_.end(),
-                        [](const auto& a, const auto& b) { return !a.isIpV6() && b.isIpV6(); });
-                    thisPtr->connectNextAddressInLoop();
-                });
+                }
+                if (thisPtr->peerAddresses_.empty()) {
+                    thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
+                    return;
+                }
+                // Prefer IPv4 on machines whose IPv6 route may be absent or
+                // incomplete, while retaining every result as a fallback.
+                std::stable_sort(
+                    thisPtr->peerAddresses_.begin(), thisPtr->peerAddresses_.end(),
+                    [](const auto& a, const auto& b) { return !a.isIpV6() && b.isIpV6(); });
+                thisPtr->connectNextAddressInLoop();
             });
-    });
+        });
 }
 
 void GeminiClient::haveResult(drogon::ReqResult result, const trantor::MsgBuffer* msg) {
@@ -286,29 +310,6 @@ void GeminiClient::connectNextAddressInLoop() {
 
     peerAddress_ = peerAddresses_[nextPeerAddress_++];
     phase_ = Phase::ConnectingOrTls;
-    if (!requestTimerActive_ && timeout_ > 0) {
-        auto weakPtr = weak_from_this();
-        timeoutTimerId_ = loop_->runAfter(timeout_, [weakPtr]() {
-            auto thisPtr = weakPtr.lock();
-            if (!thisPtr)
-                return;
-            const char* stage = thisPtr->phaseName();
-            trantor::TcpConnectionPtr connection;
-            if (thisPtr->client_)
-                connection = thisPtr->client_->connection();
-            if (thisPtr->phase_ == Phase::ConnectingOrTls)
-                stage = connection ? "tls-handshake" : "tcp-connect";
-            LOG_WARN << "Gemini request timeout: host=" << thisPtr->host_
-                     << " peer=" << thisPtr->peerAddress_.toIpPort() << " phase=" << stage
-                     << " socket=" << (connection ? "yes" : "no")
-                     << " raw_rx=" << (connection ? connection->bytesReceived() : 0)
-                     << " raw_tx=" << (connection ? connection->bytesSent() : 0)
-                     << " plaintext_buffered="
-                     << (connection ? connection->getRecvBuffer()->readableBytes() : 0);
-            thisPtr->haveResult(ReqResult::Timeout, nullptr);
-        });
-        requestTimerActive_ = true;
-    }
     sendRequestInLoop();
 }
 
