@@ -350,7 +350,7 @@ void GeminiServerPlugin::initAndStart(const Json::Value& config)
         // Convert gemini into HTML if approprate
         app().registerPostHandlingAdvice([](const HttpRequestPtr& req, const HttpResponsePtr& resp) {
             // if the response is a gemini response, ignore post handling
-            if (req->getHeader("protocol") != "")
+            if (!req->getAttributes()->get<std::string>("protocol").empty())
                 return;
 
             resp->addHeader("gemini-status", std::to_string(resp->getStatusCode()));
@@ -369,7 +369,7 @@ void GeminiServerPlugin::initAndStart(const Json::Value& config)
             }
         });
         app().registerPreSendingAdvice([](const HttpRequestPtr& req, const HttpResponsePtr& resp) {
-            if(req->getHeader("protocol") != "")
+            if(!req->getAttributes()->get<std::string>("protocol").empty())
                 return;
 
             if(resp->contentTypeString().find("text/gemini") == 0)

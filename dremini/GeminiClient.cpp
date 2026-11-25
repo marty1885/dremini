@@ -59,6 +59,9 @@ static ContentType parseContentType(const std::string_view& contentType) {
 namespace dremini {
 namespace internal {
 
+// Complete request and response lines include the two-byte CRLF terminator.
+static constexpr std::size_t kMaxWireLineBytes = 1024;
+
 std::optional<int> parseGeminiStatus(const std::string_view status) {
     if (status.size() != 2 || status[0] < '0' || status[0] > '9' ||
         status[1] < '0' || status[1] > '9')
@@ -82,6 +85,12 @@ GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double tim
                            : geminiTlsPolicy()),
       trust_(std::move(trust)),
       peerAddressPolicy_(std::move(peerAddressPolicy)) {
+    if (url.size() > kMaxWireLineBytes - 2)
+        throw std::invalid_argument("Gemini request line is too long");
+    if (std::any_of(url.begin(), url.end(), [](unsigned char c) {
+            return c < 0x20 || c == 0x7f;
+        }))
+        throw std::invalid_argument("Gemini URL contains a control character");
     static const std::regex re(R"(([a-z]+):\/\/([^\/:]+)(?:\:([0-9]+))?($|\/.*))");
     std::smatch match;
     if (!std::regex_match(url, match, re))
@@ -107,10 +116,12 @@ GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double tim
         port_ = static_cast<uint16_t>(portNum);
     }
 
-    if (path.empty() && url.back() != '/')
-        url_ = url + "/";
-    else
-        url_ = url;
+    if (path.empty()) {
+        if (url.size() == kMaxWireLineBytes - 2)
+            throw std::invalid_argument("Gemini request line is too long");
+        url.push_back('/');
+    }
+    url_ = std::move(url);
 }
 
 GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double timeout,
@@ -442,7 +453,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
     if (phase_ == Phase::AwaitingHeader) {
         const char* crlf = msg->findCRLF();
         if (crlf == nullptr) {
-            if (msg->readableBytes() > 1024) {
+            if (msg->readableBytes() >= kMaxWireLineBytes) {
                 haveResult(ReqResult::BadResponse, nullptr);
                 return;
             }
@@ -467,14 +478,14 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
         }
 
         const std::string_view header(msg->peek(), std::distance(msg->peek(), crlf));
-        LOG_TRACE << "Gemini header is: " << header;
-        if (header.size() < 2 || (header.size() >= 3 && header[2] != ' ') || header.size() > 1024 ||
-            header.find('\n') != std::string::npos) {
+        if (header.size() < 2 || (header.size() >= 3 && header[2] != ' ') || header.size() > kMaxWireLineBytes - 2 ||
+            header.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
             // bad response
             haveResult(ReqResult::BadResponse, nullptr);
             return;
         }
 
+        LOG_TRACE << "Gemini header is: " << header;
         auto statusCode = parseGeminiStatus(header.substr(0, 2));
         if (statusCode.has_value() == false) {
             // bad response again
