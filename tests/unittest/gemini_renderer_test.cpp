@@ -173,3 +173,19 @@ DROGON_TEST(GeminiRendererBoundsFormattingBacktracking)
         input += "*x";
     CHECK_NOTHROW(render2Html(input, true));
 }
+
+DROGON_TEST(GeminiParserPreservesInteriorCrlfOnly)
+{
+    const auto nodes = parseGemini("```\r\nbody\r\n```\r\nnext\r\n");
+    REQUIRE(nodes.size() == 2);
+    CHECK(nodes[0].orig_text == "```\r\nbody\r\n```");
+    CHECK(nodes[0].text == "body\r\n");
+    CHECK(nodes[1].orig_text == "next");
+}
+
+DROGON_TEST(GeminiRendererAllocatesDistinctHeadingIds)
+{
+    const auto html = render2Html("## A\n## A-1\n## A\n## A-2\n## A\n", true).first;
+    for (const std::string id : {"a", "a-1", "a-2", "a-2-1", "a-3"})
+        CHECK(html.find("id=\"" + id + "\"") != std::string::npos);
+}

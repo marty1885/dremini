@@ -6,6 +6,7 @@
 #include <drogon/utils/Utilities.h>
 #include <drogon/HttpViewData.h>
 
+#include <map>
 #include <numeric>
 #include <optional>
 #include <stack>
@@ -321,7 +322,7 @@ std::pair<std::string, std::string> dremini::render2Html(const std::vector<Gemin
     std::string title;
     bool last_is_list = false;
     bool last_is_backquote = false;
-    std::set<std::string> paragraph_names;
+    std::map<std::string, size_t> next_heading_suffix;
     size_t total_size = std::accumulate(nodes.begin(), nodes.end(), size_t{0}, [](size_t n, auto& node) -> size_t {return n+node.text.size();});
     res.reserve(total_size);
 
@@ -363,13 +364,14 @@ std::pair<std::string, std::string> dremini::render2Html(const std::vector<Gemin
                 res += "<"+tag+">"+text+"</"+tag+">\n";
             else {
                 std::string id = urlFriendly(text);
-                if(paragraph_names.find(id) != paragraph_names.end()) {
-                    int i = 1;
-                    while(paragraph_names.find(id+"-"+std::to_string(i)) != paragraph_names.end())
-                        i++;
-                    id += "-"+std::to_string(i);
+                auto [entry, inserted] = next_heading_suffix.try_emplace(id, 1);
+                if (!inserted) {
+                    std::string candidate;
+                    do {
+                        candidate = id + "-" + std::to_string(entry->second++);
+                    } while (!next_heading_suffix.try_emplace(candidate, 1).second);
+                    id = std::move(candidate);
                 }
-                paragraph_names.insert(id);
                 const auto escaped_id = htmlEscape(id);
                 res += "<"+tag+" id=\""+escaped_id+"\"><a href=\"#"+escaped_id+"\">"+text+"</a></"+tag+">\n";
             }

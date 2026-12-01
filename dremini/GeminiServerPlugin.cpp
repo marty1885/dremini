@@ -3,7 +3,10 @@
 #include <dremini/GeminiRenderer.hpp>
 #include <dremini/Titan.hpp>
 #include <drogon/HttpAppFramework.h>
-#include <drogon/utils/Utilities.h>
+#include <array>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
 #include <json/value.h>
 #include <charconv>
 #include <cstdint>
@@ -194,65 +197,117 @@ input[type="submit"]{
 
 )zz";
 
-static const std::string_view htmlTemplate = R"zz(
+namespace {
+class HtmlTemplate
+{
+    enum class Field { End, Title, Body, Css, InputType };
+    struct Part
+    {
+        std::string_view literal;
+        Field field;
+    };
+    std::vector<Part> parts_;
+
+  public:
+    explicit HtmlTemplate(std::string_view source)
+    {
+        for (;;)
+        {
+            const auto start = source.find("{{");
+            if (start == source.npos)
+            {
+                parts_.push_back({source, Field::End});
+                break;
+            }
+            const auto end = source.find("}}", start + 2);
+            if (end == source.npos)
+                throw std::logic_error("Unclosed HTML template placeholder");
+            const auto name = source.substr(start + 2, end - start - 2);
+            Field field;
+            if (name == "title") field = Field::Title;
+            else if (name == "body") field = Field::Body;
+            else if (name == "css") field = Field::Css;
+            else if (name == "input_type") field = Field::InputType;
+            else throw std::logic_error("Unknown HTML template placeholder");
+            parts_.push_back({source.substr(0, start), field});
+            source.remove_prefix(end + 2);
+        }
+    }
+
+    std::string render(std::string_view title, std::string_view body = {},
+                       std::string_view inputType = {}) const
+    {
+        const std::array<std::string_view, 5> values{{{}, title, body, cssTemplate, inputType}};
+        std::string html;
+        for (const auto &part : parts_)
+        {
+            html.append(part.literal);
+            html.append(values[static_cast<std::size_t>(part.field)]);
+        }
+        return html;
+    }
+};
+} // namespace
+
+static const HtmlTemplate htmlTemplate{R"zz(
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>__THIS_IS_THIS_TITLE_123456789__</title>
+    <title>{{title}}</title>
 </head>
 <body>
 <style type="text/css">
-    __THIS_IS_THIS_CSS_123456789__
+    {{css}}
 </style>
-    __THIS_IS_THIS_BODY_123456789__
+    {{body}}
     <br><br><br>
     <hr>
     <blockquote>This page is rendered from Gemini Gemtext to HTML. We recommened to get a proper Gemini client for the best experience.</blockquote>
 </body>
 </html>
 
-)zz";
-static const std::string_view userInputTemplate = R"zz(
+)zz"};
+static const HtmlTemplate userInputTemplate{R"zz(
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>__THIS_IS_THIS_TITLE_123456789__</title>
+    <title>{{title}}</title>
 </head>
 <body>
 <style type="text/css">
-    __THIS_IS_THIS_CSS_123456789__
+    {{css}}
 </style>
 <form action="" method="get">
-    <p>__THIS_IS_THIS_TITLE_123456789__</p>
-    <input type="__THIS_IS_TYPE_123456789__" name="query">
+    <p>{{title}}</p>
+    <input type="{{input_type}}" name="query">
     <input type="submit">
 </form>
 </body>
 </html>
-)zz";
+)zz"};
 
-static const std::string_view certificateRequiredTemplate = R"zz(
+static const HtmlTemplate certificateRequiredTemplate{R"zz(
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>__THIS_IS_THIS_TITLE_123456789__</title>
+    <title>{{title}}</title>
 </head>
 <body>
 <style type="text/css">
-    __THIS_IS_THIS_CSS_123456789__
+    {{css}}
 </style>
-<h1>__THIS_IS_THIS_TITLE_123456789__</h1>
+<h1>{{title}}</h1>
 <br>
 <p>A certificate is required to access this page. This feature may not be avaliable over HTTP. We recommend accessing this resource using a native Gemini porotocol browser.</p>
 </body>
 </html>
-)zz";
+)zz"};
 
 static std::optional<int> try_stoi(const std::string_view sv)
 {
@@ -377,35 +432,21 @@ void GeminiServerPlugin::initAndStart(const Json::Value& config)
                 auto [body, title] = render2Html(resp->body());
                 if(title.empty())
                     title = HttpViewData::htmlTranslate(req->path());
-                std::string html = std::string(htmlTemplate);
-                // HACK: Should use a more effectent way to compile HTML
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_BODY_123456789__", body);
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_TITLE_123456789__", title);
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_CSS_123456789__", std::string(cssTemplate));
-                resp->setBody(html);
+                resp->setBody(htmlTemplate.render(title, body));
                 resp->setContentTypeCode(CT_TEXT_HTML);
             }
             else if(resp->getHeader("gemini-status") != "" && try_stoi(resp->getHeader("gemini-status")).value_or(-1)/10 == 1)
             {
                 bool sensitive_input = resp->getHeader("gemini-status") == "11";
-                std::string html = std::string(userInputTemplate);
-                std::string title = HttpViewData::htmlTranslate(resp->getHeader("meta"));
-                // HACK: Should use a more effectent way to compile HTML
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_TITLE_123456789__", title);
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_CSS_123456789__", std::string(cssTemplate));
-                drogon::utils::replaceAll(html, "__THIS_IS_TYPE_123456789__", sensitive_input ? "password" : "text");
-                resp->setBody(html);
+                const auto title = HttpViewData::htmlTranslate(resp->getHeader("meta"));
+                resp->setBody(userInputTemplate.render(title, {}, sensitive_input ? "password" : "text"));
                 resp->setStatusCode(k200OK);
                 resp->setContentTypeCode(CT_TEXT_HTML);
             }
             else if(resp->getHeader("gemini-status") != "" && try_stoi(resp->getHeader("gemini-status")).value_or(-1) == 60)
             {
-                std::string html = std::string(certificateRequiredTemplate);
-                std::string title = HttpViewData::htmlTranslate(resp->getHeader("meta"));
-                // HACK: Should use a more effectent way to compile HTML
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_TITLE_123456789__", title);
-                drogon::utils::replaceAll(html, "__THIS_IS_THIS_CSS_123456789__", std::string(cssTemplate));
-                resp->setBody(html);
+                const auto title = HttpViewData::htmlTranslate(resp->getHeader("meta"));
+                resp->setBody(certificateRequiredTemplate.render(title));
                 resp->setStatusCode(k412PreconditionFailed);
                 resp->setContentTypeCode(CT_TEXT_HTML);
             }

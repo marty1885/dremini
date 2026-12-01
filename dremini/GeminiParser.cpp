@@ -131,7 +131,7 @@ std::vector<GeminiASTNode> parseGemini(const std::string_view str)
 
                 if(startsWith(line, "```")) {
                     std::string_view original_text(str.data()+preformatted_text_start,
-                                                   i-preformatted_text_start);
+                                                   line_start - preformatted_text_start + line.size());
                     std::string_view preformatted_text(str.data()+preformatted_text_start,
                                                        line_start-preformatted_text_start);
                     GeminiASTNode node;
@@ -145,8 +145,8 @@ std::vector<GeminiASTNode> parseGemini(const std::string_view str)
                         if(!content.empty() && content.back() != '\n')
                             content.push_back('\n');
                     }
-                    node.text = content;
-                    node.meta = preformatted_text_meta;
+                    node.text = std::move(content);
+                    node.meta = std::move(preformatted_text_meta);
                     node.type = "preformatted_text";
                     in_preformatted_text = false;
                     nodes.emplace_back(std::move(node));
