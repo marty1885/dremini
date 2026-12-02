@@ -249,10 +249,11 @@ void GeminiServer::setIoThreadNum(size_t n)
 
 void GeminiServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf, TitanOptions options)
 {
-    const LayoutJitter layoutJitter;
+    const LayoutJitter layoutJitter; // allocats some heap
+    // Also random stack gap
     auto *stackJitter = static_cast<volatile unsigned char *>(
         __builtin_alloca(layoutJitter.stackBytes()));
-    layoutJitter.touchStack(stackJitter, layoutJitter.stackBytes());
+    layoutJitter.touchMemory(stackJitter, layoutJitter.stackBytes());
 
     if (const auto state = conn->getContext<ConnectionState>(); state &&
         state->phase == ConnectionState::Phase::Dispatched)

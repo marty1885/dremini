@@ -12,8 +12,7 @@ LayoutJitter::LayoutJitter()
         std::terminate();
     const auto size = 64 + random_[0] % 4033;
     heap_.reset(new unsigned char[size]);
-    auto *memory = static_cast<volatile unsigned char *>(heap_.get());
-    touchStack(memory, size);
+    touchMemory(static_cast<volatile unsigned char *>(heap_.get()), size);
 }
 
 std::size_t LayoutJitter::stackBytes() const noexcept
@@ -21,7 +20,7 @@ std::size_t LayoutJitter::stackBytes() const noexcept
     return 64 + random_[1] % 61 * 16;
 }
 
-void LayoutJitter::touchStack(volatile unsigned char *memory, std::size_t size) const noexcept
+void LayoutJitter::touchMemory(volatile unsigned char *memory, std::size_t size) noexcept
 {
     // Fully initialize every byte. Each aligned word has noncanonical high
     // bits on x86-64 (including LA57). Every byte also has high bits 10,
