@@ -66,7 +66,9 @@ protected:
                                  const drogon::HttpResponsePtr& resp);
     static void sendClaimedResponseBack(const trantor::TcpConnectionPtr& conn,
                                         const drogon::HttpResponsePtr& resp);
-    void onConnection(const trantor::TcpConnectionPtr &conn);
+    static void onConnection(const trantor::TcpConnectionPtr &conn,
+                             const std::shared_ptr<ConnectionLimiter> &limiter,
+                             const trantor::TLSPolicyPtr &tlsPolicy);
     static void onMessage(const trantor::TcpConnectionPtr &conn, trantor::MsgBuffer *buf,
                           TitanOptions options);
     static void dispatchRequest(const trantor::TcpConnectionPtr &conn,

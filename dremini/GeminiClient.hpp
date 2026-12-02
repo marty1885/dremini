@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -64,6 +65,8 @@ inline trantor::TLSPolicyPtr withClientCert(const std::string& certificatePath,
 namespace internal
 {
 
+std::optional<int> parseGeminiStatus(std::string_view status);
+
 class GeminiClient : public std::enable_shared_from_this<GeminiClient>
 {
 public:
@@ -107,6 +110,8 @@ public:
     }
 
 protected:
+    void fireInLoop();
+    void startRequestTimerInLoop();
     void connectNextAddressInLoop();
     void sendRequestInLoop();
     void onRecvMessage(const trantor::TcpConnectionPtr &connPtr,
@@ -130,7 +135,6 @@ protected:
     trantor::InetAddress peerAddress_;
     std::vector<trantor::InetAddress> peerAddresses_;
     size_t nextPeerAddress_{0};
-    bool headerReceived_ = false;
     int responseStatus_ = 0;
     std::string resoneseMeta_;
     trantor::TimerId timeoutTimerId_;
@@ -142,6 +146,7 @@ protected:
     {
         Resolving,
         ConnectingOrTls,
+        VerifyingPeer,
         AwaitingHeader,
         ReceivingBody,
         Complete
@@ -150,7 +155,6 @@ protected:
     bool callbackCalled_ = false;
     ServerTrust trust_;
     PeerAddressPolicy peerAddressPolicy_;
-    bool trustStarted_ = false;
 };
 
 }

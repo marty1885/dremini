@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <dremini/GeminiClient.hpp>
 #include <list>
 #include <random>
@@ -54,19 +55,23 @@ static ContentType parseContentType(const std::string_view& contentType) {
     return iter->second;
 }
 
-static std::optional<int> try_stoi(const std::string_view sv) {
-    try {
-        size_t pos = 0;
-        return std::stoi(sv.data(), &pos);
-        if (pos != sv.size())
-            return std::nullopt;
-    } catch (const std::exception& e) {
-        return std::nullopt;
-    }
-}
 
 namespace dremini {
 namespace internal {
+
+// Complete request and response lines include the two-byte CRLF terminator.
+static constexpr std::size_t kMaxWireLineBytes = 1024;
+
+std::optional<int> parseGeminiStatus(const std::string_view status) {
+    if (status.size() != 2 || status[0] < '0' || status[0] > '9' ||
+        status[1] < '0' || status[1] > '9')
+        return std::nullopt;
+    int value = 0;
+    const auto result = std::from_chars(status.data(), status.data() + status.size(), value);
+    if (result.ec != std::errc{} || result.ptr != status.data() + status.size())
+        return std::nullopt;
+    return value;
+}
 
 GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double timeout,
                            intmax_t maxBodySize, double maxTransferDuration, ServerTrust trust,
@@ -80,6 +85,12 @@ GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double tim
                            : geminiTlsPolicy()),
       trust_(std::move(trust)),
       peerAddressPolicy_(std::move(peerAddressPolicy)) {
+    if (url.size() > kMaxWireLineBytes - 2)
+        throw std::invalid_argument("Gemini request line is too long");
+    if (std::any_of(url.begin(), url.end(), [](unsigned char c) {
+            return c < 0x20 || c == 0x7f;
+        }))
+        throw std::invalid_argument("Gemini URL contains a control character");
     static const std::regex re(R"(([a-z]+):\/\/([^\/:]+)(?:\:([0-9]+))?($|\/.*))");
     std::smatch match;
     if (!std::regex_match(url, match, re))
@@ -105,10 +116,12 @@ GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double tim
         port_ = static_cast<uint16_t>(portNum);
     }
 
-    if (path.empty() && url.back() != '/')
-        url_ = url + "/";
-    else
-        url_ = url;
+    if (path.empty()) {
+        if (url.size() == kMaxWireLineBytes - 2)
+            throw std::invalid_argument("Gemini request line is too long");
+        url.push_back('/');
+    }
+    url_ = std::move(url);
 }
 
 GeminiClient::GeminiClient(std::string url, trantor::EventLoop* loop, double timeout,
@@ -136,6 +149,8 @@ const char* GeminiClient::phaseName() const {
             return "dns";
         case Phase::ConnectingOrTls:
             return "tcp-or-tls";
+        case Phase::VerifyingPeer:
+            return "peer-verification";
         case Phase::AwaitingHeader:
             return "gemini-header";
         case Phase::ReceivingBody:
@@ -146,69 +161,95 @@ const char* GeminiClient::phaseName() const {
     return "unknown";
 }
 
+void GeminiClient::startRequestTimerInLoop() {
+    if (!requestTimerActive_ && timeout_ > 0) {
+        auto weakPtr = weak_from_this();
+        timeoutTimerId_ = loop_->runAfter(timeout_, [weakPtr]() {
+            auto thisPtr = weakPtr.lock();
+            if (!thisPtr)
+                return;
+            const char* stage = thisPtr->phaseName();
+            trantor::TcpConnectionPtr connection;
+            if (thisPtr->client_)
+                connection = thisPtr->client_->connection();
+            if (thisPtr->phase_ == Phase::ConnectingOrTls)
+                stage = connection ? "tls-handshake" : "tcp-connect";
+            LOG_WARN << "Gemini request timeout: host=" << thisPtr->host_
+                     << " peer=" << thisPtr->peerAddress_.toIpPort() << " phase=" << stage
+                     << " socket=" << (connection ? "yes" : "no")
+                     << " raw_rx=" << (connection ? connection->bytesReceived() : 0)
+                     << " raw_tx=" << (connection ? connection->bytesSent() : 0)
+                     << " plaintext_buffered="
+                     << (connection ? connection->getRecvBuffer()->readableBytes() : 0);
+            thisPtr->haveResult(ReqResult::Timeout, nullptr);
+        });
+        requestTimerActive_ = true;
+    }
+}
+
 void GeminiClient::fire() {
+    loop_->runInLoop([self = shared_from_this()] { self->fireInLoop(); });
+}
+
+void GeminiClient::fireInLoop() {
+    startRequestTimerInLoop();
     if (isIPString(host_)) {
         bool isIpV6 = host_.find(":") != std::string::npos;
         trantor::InetAddress address(host_, port_, isIpV6);
         if (!peerAddressPolicy_(address)) {
-            if (loop_->isInLoopThread())
-                haveResult(ReqResult::BadServerAddress, nullptr);
-            else
-                loop_->queueInLoop([thisPtr = shared_from_this()] {
-                    thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
-                });
+            haveResult(ReqResult::BadServerAddress, nullptr);
             return;
         }
         peerAddresses_.push_back(address);
-        if (loop_->isInLoopThread())
-            connectNextAddressInLoop();
-        else
-            loop_->queueInLoop(
-                [thisPtr = shared_from_this()] { thisPtr->connectNextAddressInLoop(); });
+        connectNextAddressInLoop();
         return;
     }
 
-    loop_->runInLoop([thisPtr = shared_from_this()]() {
-        if (!resolver)
-            resolver = trantor::Resolver::newResolver(thisPtr->loop_, 10);
-        resolver->resolve(
-            thisPtr->host_, [thisPtr](const std::vector<trantor::InetAddress>& addresses) {
-                // NormalResolver completes on its blocking DNS worker pool, while
-                // AresResolver completes on the EventLoop.  GeminiClient state,
-                // timers, and TcpClient must only be touched by the owning loop.
-                // Always enqueue so both resolver implementations have identical
-                // callback affinity.
-                thisPtr->loop_->queueInLoop([thisPtr, addresses]() {
-                    for (const auto& addr : addresses) {
-                        const auto ip = addr.toIp();
-                        // Resolver failure sentinels constructed from sockaddr
-                        // carry a valid-family flag, so isUnspecified() alone is
-                        // insufficient.
-                        if (!addr.isUnspecified() && ip != "0.0.0.0" && ip != "::") {
-                            trantor::InetAddress peer(ip, thisPtr->port_, addr.isIpV6());
-                            if (thisPtr->peerAddressPolicy_(peer))
-                                thisPtr->peerAddresses_.push_back(peer);
-                        }
+    if (!resolver)
+        resolver = trantor::Resolver::newResolver(loop_, 10);
+    resolver->resolve(
+        host_, [weak = weak_from_this()](const std::vector<trantor::InetAddress>& addresses) {
+            // NormalResolver completes on its blocking DNS worker pool, while
+            // AresResolver completes on the EventLoop.  GeminiClient state,
+            // timers, and TcpClient must only be touched by the owning loop.
+            // Always enqueue so both resolver implementations have identical
+            // callback affinity.
+            const auto client = weak.lock();
+            if (!client) return;
+            client->loop_->queueInLoop([weak, addresses]() {
+                const auto thisPtr = weak.lock();
+                if (!thisPtr || thisPtr->callbackCalled_) return;
+                for (const auto& addr : addresses) {
+                    const auto ip = addr.toIp();
+                    // Resolver failure sentinels constructed from sockaddr
+                    // carry a valid-family flag, so isUnspecified() alone is
+                    // insufficient.
+                    if (!addr.isUnspecified() && ip != "0.0.0.0" && ip != "::") {
+                        trantor::InetAddress peer(ip, thisPtr->port_, addr.isIpV6());
+                        if (thisPtr->peerAddressPolicy_(peer))
+                            thisPtr->peerAddresses_.push_back(peer);
                     }
-                    if (thisPtr->peerAddresses_.empty()) {
-                        thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
-                        return;
-                    }
-                    // Prefer IPv4 on machines whose IPv6 route may be absent or
-                    // incomplete, while retaining every result as a fallback.
-                    std::stable_sort(
-                        thisPtr->peerAddresses_.begin(), thisPtr->peerAddresses_.end(),
-                        [](const auto& a, const auto& b) { return !a.isIpV6() && b.isIpV6(); });
-                    thisPtr->connectNextAddressInLoop();
-                });
+                }
+                if (thisPtr->peerAddresses_.empty()) {
+                    thisPtr->haveResult(ReqResult::BadServerAddress, nullptr);
+                    return;
+                }
+                // Prefer IPv4 on machines whose IPv6 route may be absent or
+                // incomplete, while retaining every result as a fallback.
+                std::stable_sort(
+                    thisPtr->peerAddresses_.begin(), thisPtr->peerAddresses_.end(),
+                    [](const auto& a, const auto& b) { return !a.isIpV6() && b.isIpV6(); });
+                thisPtr->connectNextAddressInLoop();
             });
-    });
+        });
 }
 
 void GeminiClient::haveResult(drogon::ReqResult result, const trantor::MsgBuffer* msg) {
     loop_->assertInLoopThread();
     if (callbackCalled_ == true)
         return;
+    if (result == ReqResult::Ok && phase_ != Phase::ReceivingBody)
+        result = ReqResult::BadResponse;
     callbackCalled_ = true;
 
     phase_ = Phase::Complete;
@@ -225,12 +266,6 @@ void GeminiClient::haveResult(drogon::ReqResult result, const trantor::MsgBuffer
         callback_(result, nullptr);
         return;
     }
-    if (!headerReceived_) {
-        client_ = nullptr;
-        callback_(ReqResult::BadResponse, nullptr);
-        return;
-    }
-
     // check ok. now we can get the body
     auto resp = HttpResponse::newHttpResponse();
     if (client_) {
@@ -286,34 +321,10 @@ void GeminiClient::connectNextAddressInLoop() {
 
     peerAddress_ = peerAddresses_[nextPeerAddress_++];
     phase_ = Phase::ConnectingOrTls;
-    if (!requestTimerActive_ && timeout_ > 0) {
-        auto weakPtr = weak_from_this();
-        timeoutTimerId_ = loop_->runAfter(timeout_, [weakPtr]() {
-            auto thisPtr = weakPtr.lock();
-            if (!thisPtr)
-                return;
-            const char* stage = thisPtr->phaseName();
-            trantor::TcpConnectionPtr connection;
-            if (thisPtr->client_)
-                connection = thisPtr->client_->connection();
-            if (thisPtr->phase_ == Phase::ConnectingOrTls)
-                stage = connection ? "tls-handshake" : "tcp-connect";
-            LOG_WARN << "Gemini request timeout: host=" << thisPtr->host_
-                     << " peer=" << thisPtr->peerAddress_.toIpPort() << " phase=" << stage
-                     << " socket=" << (connection ? "yes" : "no")
-                     << " raw_rx=" << (connection ? connection->bytesReceived() : 0)
-                     << " raw_tx=" << (connection ? connection->bytesSent() : 0)
-                     << " plaintext_buffered="
-                     << (connection ? connection->getRecvBuffer()->readableBytes() : 0);
-            thisPtr->haveResult(ReqResult::Timeout, nullptr);
-        });
-        requestTimerActive_ = true;
-    }
     sendRequestInLoop();
 }
 
 void GeminiClient::sendRequestInLoop() {
-    trustStarted_ = false;
     auto weakPtr = weak_from_this();
     client_ = std::make_shared<trantor::TcpClient>(loop_, peerAddress_, "GeminiClient");
     auto tlsPolicy = std::make_shared<trantor::TLSPolicy>(*tlsPolicy_);
@@ -333,7 +344,7 @@ void GeminiClient::sendRequestInLoop() {
         LOG_TRACE << "This is " << (void*)thisPtr.get();
 
         if (connPtr->connected()) {
-            if (thisPtr->trustStarted_)
+            if (thisPtr->phase_ != Phase::ConnectingOrTls)
                 return;
             const auto certificate = connPtr->peerCertificate();
             if (!certificate) {
@@ -341,7 +352,7 @@ void GeminiClient::sendRequestInLoop() {
                 connPtr->forceClose();
                 return;
             }
-            thisPtr->trustStarted_ = true;
+            thisPtr->phase_ = Phase::VerifyingPeer;
             const auto decision = std::make_shared<std::atomic_bool>(false);
             const std::weak_ptr<trantor::TcpConnection> weakConnection = connPtr;
             try {
@@ -358,7 +369,8 @@ void GeminiClient::sendRequestInLoop() {
                         self->loop_->runInLoop([weakPtr, weakConnection, accepted] {
                             const auto self = weakPtr.lock();
                             const auto connection = weakConnection.lock();
-                            if (!self || !connection || self->callbackCalled_)
+                            if (!self || !connection || self->phase_ != Phase::VerifyingPeer ||
+                                !self->client_ || self->client_->connection() != connection)
                                 return;
                             if (!connection->connected()) {
                                 self->haveResult(ReqResult::NetworkFailure, nullptr);
@@ -379,7 +391,10 @@ void GeminiClient::sendRequestInLoop() {
                 connPtr->forceClose();
             }
         } else {
-            thisPtr->haveResult(ReqResult::Ok, connPtr->getRecvBuffer());
+            if (thisPtr->phase_ == Phase::VerifyingPeer)
+                thisPtr->haveResult(ReqResult::NetworkFailure, nullptr);
+            else
+                thisPtr->haveResult(ReqResult::Ok, connPtr->getRecvBuffer());
         }
     });
     client_->setSSLErrorCallback([weakPtr](trantor::SSLError err) {
@@ -420,6 +435,14 @@ void GeminiClient::sendRequestInLoop() {
 
 void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
                                  trantor::MsgBuffer* msg) {
+    if (phase_ == Phase::Complete)
+        return;
+    if (phase_ != Phase::AwaitingHeader && phase_ != Phase::ReceivingBody) {
+        haveResult(ReqResult::BadResponse, nullptr);
+        connPtr->forceClose();
+        return;
+    }
+
     const LayoutJitter layoutJitter;
     auto *stackJitter = static_cast<volatile unsigned char *>(
         __builtin_alloca(layoutJitter.stackBytes()));
@@ -427,22 +450,19 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
 
     LOG_TRACE << "Got data from Gemini server";
 
-    if (!headerReceived_) {
+    if (phase_ == Phase::AwaitingHeader) {
         const char* crlf = msg->findCRLF();
         if (crlf == nullptr) {
-            if (msg->readableBytes() > 1024) {
+            if (msg->readableBytes() >= kMaxWireLineBytes) {
                 haveResult(ReqResult::BadResponse, nullptr);
                 return;
             }
             return;
         }
-        headerReceived_ = true;
-
         if (requestTimerActive_) {
             loop_->invalidateTimer(timeoutTimerId_);
             requestTimerActive_ = false;
         }
-        phase_ = Phase::ReceivingBody;
         if (maxTransferDuration_ > 0 && !transferTimerActive_) {
             auto weakPtr = weak_from_this();
             transferTimerId_ = loop_->runAfter(maxTransferDuration_, [weakPtr]() {
@@ -458,15 +478,15 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
         }
 
         const std::string_view header(msg->peek(), std::distance(msg->peek(), crlf));
-        LOG_TRACE << "Gemini header is: " << header;
-        if (header.size() < 2 || (header.size() >= 3 && header[2] != ' ') || header.size() > 1024 ||
-            header.find('\n') != std::string::npos) {
+        if (header.size() < 2 || (header.size() >= 3 && header[2] != ' ') || header.size() > kMaxWireLineBytes - 2 ||
+            header.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
             // bad response
             haveResult(ReqResult::BadResponse, nullptr);
             return;
         }
 
-        auto statusCode = try_stoi(std::string(header.begin(), header.begin() + 2));
+        LOG_TRACE << "Gemini header is: " << header;
+        auto statusCode = parseGeminiStatus(header.substr(0, 2));
         if (statusCode.has_value() == false) {
             // bad response again
             haveResult(ReqResult::BadResponse, nullptr);
@@ -482,6 +502,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
             else
                 resoneseMeta_ = "";
         }
+        phase_ = Phase::ReceivingBody;
         if (!downloadMimes_.empty() && responseStatus_ / 10 == 2) {
             std::string mime = resoneseMeta_.substr(0, resoneseMeta_.find_first_of("; ,"));
             if (std::find(downloadMimes_.begin(), downloadMimes_.end(), mime) ==
