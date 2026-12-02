@@ -15,7 +15,7 @@ class LayoutJitter
     LayoutJitter(const LayoutJitter &) = delete;
     LayoutJitter &operator=(const LayoutJitter &) = delete;
     [[nodiscard]] std::size_t stackBytes() const noexcept;
-    static void touchMemory(volatile unsigned char *memory, std::size_t size) noexcept;
+    void touchMemory(volatile unsigned char *memory, std::size_t size) const noexcept;
 
   private:
     std::array<std::uint64_t, 2> random_{};

@@ -446,7 +446,7 @@ void GeminiClient::onRecvMessage(const trantor::TcpConnectionPtr& connPtr,
     const LayoutJitter layoutJitter;
     auto *stackJitter = static_cast<volatile unsigned char *>(
         __builtin_alloca(layoutJitter.stackBytes()));
-    layoutJitter.touchStack(stackJitter, layoutJitter.stackBytes());
+    layoutJitter.touchMemory(stackJitter, layoutJitter.stackBytes());
 
     LOG_TRACE << "Got data from Gemini server";
 
